@@ -87,9 +87,11 @@ public final class AiChatService {
                 HttpResponse<String> response = HTTP.send(buildRequest(url, apiKey), HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() != 200) {
                     DsAssistantMod.LOGGER.warn("API 返回错误码 {}: {}", response.statusCode(), response.body());
-                    if (attemptsLeft.getAndDecrement() <= 0) {
+                    // 仅对可重试的错误码（限流/网关/服务端错误）重试，400/401/403 等直接失败
+                    if (!isRetryable(response.statusCode()) || attemptsLeft.getAndDecrement() <= 0) {
                         return AiResult.fail("请求失败，HTTP 错误码 " + response.statusCode());
                     }
+                    backoff();
                     continue;
                 }
                 return handleSuccess(response.body());
@@ -101,8 +103,23 @@ public final class AiChatService {
                 if (attemptsLeft.getAndDecrement() <= 0) {
                     return AiResult.fail("网络请求失败：" + e.getMessage());
                 }
+                try {
+                    backoff();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return AiResult.fail("请求被中断");
+                }
             }
         }
+    }
+
+    /** 408 超时、429 限流、5xx 服务端错误值得重试；其余客户端错误重试无意义。 */
+    private static boolean isRetryable(int statusCode) {
+        return statusCode == 408 || statusCode == 429 || statusCode >= 500;
+    }
+
+    private static void backoff() throws InterruptedException {
+        Thread.sleep(500);
     }
 
     private static HttpRequest buildRequest(String url, String apiKey) {
@@ -197,15 +214,34 @@ public final class AiChatService {
     }
 
     /**
-     * 清理回复：移除控制字符；超过长度上限时优先按句尾/换行截断。
+     * 清理回复：移除控制字符；超过长度上限时优先按句尾（含中文标点）/换行截断，
+     * 并保证附加上省略号后总长不超过 {@link #MAX_RESPONSE_LENGTH}（MC 聊天上限）。
      */
     private static String cleanResponse(String text) {
         String cleaned = text.replaceAll("[\\p{Cc}\\p{Cf}\\p{Co}\\p{Cn}]", "");
         if (cleaned.length() <= MAX_RESPONSE_LENGTH) {
             return cleaned;
         }
-        int sentenceCut = Math.max(cleaned.lastIndexOf('.', MAX_RESPONSE_LENGTH), cleaned.lastIndexOf('\n', MAX_RESPONSE_LENGTH));
-        int cut = sentenceCut > MAX_RESPONSE_LENGTH - 56 ? sentenceCut : MAX_RESPONSE_LENGTH;
-        return cleaned.substring(0, cut + 1) + "……";
+        // 预留 1 个字符给省略号 "…"
+        int hardCut = MAX_RESPONSE_LENGTH - 1;
+        int sentenceCut = -1;
+        for (int i = hardCut - 1; i > hardCut - 56; i--) {
+            char c = cleaned.charAt(i);
+            if (c == '.' || c == '\n' || c == '。' || c == '！' || c == '？' || c == '!' || c == '?') {
+                sentenceCut = i;
+                break;
+            }
+        }
+        int cut = sentenceCut > 0 ? sentenceCut + 1 : hardCut;
+        // 避免切在代理对中间（emoji 等增补字符）
+        if (cut > 0 && Character.isHighSurrogate(cleaned.charAt(cut - 1))) {
+            cut--;
+        }
+        return cleaned.substring(0, cut) + "…";
+    }
+
+    /** 清空对话历史（换人格、退出世界时调用）。 */
+    public static void clearHistory() {
+        HISTORY.clear();
     }
 }

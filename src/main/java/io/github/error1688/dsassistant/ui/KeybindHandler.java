@@ -3,7 +3,6 @@ package io.github.error1688.dsassistant.ui;
 import io.github.error1688.dsassistant.DsAssistantMod;
 import io.github.error1688.dsassistant.config.ClientConfig;
 import net.minecraft.ChatFormatting;
-import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.api.distmarker.Dist;
@@ -33,6 +32,7 @@ public final class KeybindHandler {
         while (KeyBindings.TOGGLE_MOD.consumeClick()) {
             boolean newState = !ClientConfig.get().enabled();
             ClientConfig.get().enabledValue().set(newState);
+            ClientConfig.get().save(); // 落盘，重启后保留开关状态
             mc.player.displayClientMessage(
                     Component.literal(DsAssistantMod.MOD_ID + ": " + (newState ? "已启用" : "已禁用"))
                             .withStyle(newState ? ChatFormatting.GREEN : ChatFormatting.RED),

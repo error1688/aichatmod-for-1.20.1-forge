@@ -13,12 +13,12 @@ import io.github.error1688.dsassistant.usage.UsageTracker;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.api.distmarker.Dist;
-import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.client.event.RegisterClientCommandsEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 /**
- * 客户端命令：
+ * 客户端命令（仅本地解析，不会发送到服务器）：
  * <ul>
  *   <li>{@code /dsassistant reply <player> <message>} —— 为指定玩家的消息请求 AI 回复</li>
  *   <li>{@code /dsassistant usage} —— 查看 API 用量统计</li>
@@ -31,7 +31,7 @@ public final class DsAssistantCommand {
     }
 
     @SubscribeEvent
-    public static void onRegisterCommands(RegisterCommandsEvent event) {
+    public static void onRegisterCommands(RegisterClientCommandsEvent event) {
         CommandDispatcher<CommandSourceStack> dispatcher = event.getDispatcher();
         dispatcher.register(literal("dsassistant")
                 .then(literal("reply")

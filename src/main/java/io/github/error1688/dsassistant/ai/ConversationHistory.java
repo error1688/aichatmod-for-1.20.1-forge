@@ -30,7 +30,7 @@ public final class ConversationHistory {
         messages.clear();
     }
 
-    /** @return 历史快照（不含正在发送的新消息）。 */
+    /** @return 历史快照；调用方若在快照前已 {@link #addUser}，快照会包含该新消息。 */
     public synchronized List<ChatMessage> snapshot() {
         return new ArrayList<>(messages);
     }

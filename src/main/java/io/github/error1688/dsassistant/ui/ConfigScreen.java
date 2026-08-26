@@ -9,6 +9,7 @@ import io.github.error1688.dsassistant.usage.UsageTracker;
 import net.minecraft.ChatFormatting;
 import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.CycleButton;
@@ -18,8 +19,11 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -41,6 +45,10 @@ public class ConfigScreen extends Screen {
 
     private final Screen parent;
     private final ClientConfig config = ClientConfig.get();
+
+    /** 随滚动条平移的控件及其布局基准 Y（滚动时直接改写控件 Y，保证命中检测一致）。 */
+    private final List<AbstractWidget> scrollables = new ArrayList<>();
+    private final Map<AbstractWidget, Integer> baseY = new IdentityHashMap<>();
 
     /** init 期间逐行下移的游标；init 结束后即内容总高度。 */
     private int layoutY = TOP_MARGIN;
@@ -69,6 +77,9 @@ public class ConfigScreen extends Screen {
     @Override
     protected void init() {
         this.layoutY = TOP_MARGIN;
+        this.scrollables.clear();
+        this.baseY.clear();
+        this.scrollOffset = 0;
         int x = this.width / 2 - CONTROL_WIDTH / 2;
 
         enabledButton = addBooleanCycle(x, "模组状态", config.enabled());
@@ -97,16 +108,20 @@ public class ConfigScreen extends Screen {
         temperatureBox = addEditBox(x, "温度 (0.0 - 2.0)", String.valueOf(config.temperature()),
                 box -> box.setFilter(s -> s.matches("\\d*\\.?\\d*")));
 
-        debugCheckbox = new Checkbox(x, takeRow(), 20, 20, Component.literal("调试模式"), config.debug());
+        int checkboxY = takeRow();
+        debugCheckbox = new Checkbox(x, checkboxY, 20, 20, Component.literal("调试模式"), config.debug());
+        track(debugCheckbox, checkboxY);
         addRenderableWidget(debugCheckbox);
 
+        int usageY = takeRow();
         usageTextWidget = new StringWidget(Component.literal(UsageTracker.get().formatSummary()), this.font);
-        usageTextWidget.setPosition(x, takeRow());
+        usageTextWidget.setPosition(x, usageY);
+        track(usageTextWidget, usageY);
         usageTextWidget.setWidth(CONTROL_WIDTH);
         addRenderableWidget(usageTextWidget);
 
-        // 底部：保存 / 取消
-        int bottomY = Math.min(takeRow() + 5, this.height - 28);
+        // 底部：保存 / 取消（固定在屏幕底端，不随滚动平移）
+        int bottomY = this.height - 28;
         addRenderableWidget(Button.builder(Component.literal("保存"), btn -> {
                 save();
                 onClose();
@@ -114,7 +129,8 @@ public class ConfigScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("取消"), btn -> onClose())
                 .bounds(x + CONTROL_WIDTH / 2 + 5, bottomY, CONTROL_WIDTH / 2 - 5, 20).build());
 
-        contentHeight = bottomY + 30;
+        contentHeight = layoutY + 10;
+        applyScroll();
     }
 
     // ------------------------------------------------------------------
@@ -125,6 +141,23 @@ public class ConfigScreen extends Screen {
         int y = layoutY;
         layoutY += ROW_HEIGHT;
         return y;
+    }
+
+    /** 登记一个随滚动平移的控件及其基准 Y。 */
+    private void track(AbstractWidget widget, int y) {
+        scrollables.add(widget);
+        baseY.put(widget, y);
+    }
+
+    /** 按当前 scrollOffset 改写所有滚动控件的实际 Y，保证命中检测与渲染一致。 */
+    private void applyScroll() {
+        int offset = scrollOffset();
+        for (AbstractWidget widget : scrollables) {
+            int y = baseY.get(widget) - offset;
+            widget.setY(y);
+            // 滚出可视区的控件屏蔽输入（渲染由 scissor 裁剪）
+            widget.active = y >= 16 - 2 && y + widget.getHeight() <= this.height - 32 + 2;
+        }
     }
 
     private CycleButton<Boolean> addBooleanCycle(int x, String label, boolean initial) {
@@ -149,12 +182,15 @@ public class ConfigScreen extends Screen {
         CycleButton<T> button = onChange == null
                 ? builder.create(x, y, CONTROL_WIDTH, 20, Component.literal(label + ": "), (btn, value) -> { })
                 : builder.create(x, y, CONTROL_WIDTH, 20, Component.literal(label + ": "), onChange::accept);
+        track(button, y);
         addRenderableWidget(button);
         return button;
     }
 
     private EditBox addEditBox(int x, String hint, String initial, Consumer<EditBox> customizer) {
-        EditBox box = new EditBox(this.font, x, takeRow(), CONTROL_WIDTH, 20, Component.literal(hint));
+        int y = takeRow();
+        EditBox box = new EditBox(this.font, x, y, CONTROL_WIDTH, 20, Component.literal(hint));
+        track(box, y);
         box.setValue(initial);
         box.setMaxLength(Integer.MAX_VALUE);
         if (customizer != null) {
@@ -166,21 +202,28 @@ public class ConfigScreen extends Screen {
 
     private void addInfoLine(int x, String text) {
         StringWidget widget = new StringWidget(Component.literal(text), this.font);
-        widget.setPosition(x, takeRow());
+        int y = takeRow();
+        widget.setPosition(x, y);
+        track(widget, y);
         widget.setWidth(CONTROL_WIDTH);
         widget.setColor(0xFFAAAAAA);
         addRenderableWidget(widget);
     }
 
     private void addButtonRow(int x, String text, Runnable action) {
-        addRenderableWidget(Button.builder(Component.literal(text), btn -> action.run())
-                .bounds(x, takeRow(), CONTROL_WIDTH, 20)
-                .build());
+        int y = takeRow();
+        Button button = Button.builder(Component.literal(text), btn -> action.run())
+                .bounds(x, y, CONTROL_WIDTH, 20)
+                .build();
+        track(button, y);
+        addRenderableWidget(button);
     }
 
     private void addHintLine(int x, String text) {
         StringWidget widget = new StringWidget(Component.literal(text).withStyle(ChatFormatting.GRAY), this.font);
-        widget.setPosition(x, takeRow());
+        int y = takeRow();
+        widget.setPosition(x, y);
+        track(widget, y);
         widget.setWidth(CONTROL_WIDTH);
         addRenderableWidget(widget);
     }
@@ -222,8 +265,7 @@ public class ConfigScreen extends Screen {
         config.autoReplyEnabledValue().set(autoReplyButton.getValue());
 
         config.maxTokensValue().set(parseInRange(maxTokensBox.getValue(), config.maxTokens(), 1, 2000));
-        config.temperatureValue().set((double) parseInRange(temperatureBox.getValue(),
-                (int) Math.round(config.temperature() * 10), 0, 20) / 10.0);
+        config.temperatureValue().set(parseDoubleInRange(temperatureBox.getValue(), config.temperature(), 0.0, 2.0));
 
         config.debugValue().set(debugCheckbox.selected());
         config.save();
@@ -236,6 +278,16 @@ public class ConfigScreen extends Screen {
             return Math.max(min, Math.min(max, Integer.parseInt(input.trim())));
         } catch (NumberFormatException e) {
             DsAssistantMod.LOGGER.warn("无效的数值输入 \"{}\"，保留原值 {}", input, fallback);
+            return Math.max(min, Math.min(max, fallback));
+        }
+    }
+
+    /** 解析小数并夹取到 [min, max]；解析失败回退到 fallback。 */
+    private static double parseDoubleInRange(String input, double fallback, double min, double max) {
+        try {
+            return Math.max(min, Math.min(max, Double.parseDouble(input.trim())));
+        } catch (NumberFormatException e) {
+            DsAssistantMod.LOGGER.warn("无效的小数输入 \"{}\"，保留原值 {}", input, fallback);
             return Math.max(min, Math.min(max, fallback));
         }
     }
@@ -269,7 +321,8 @@ public class ConfigScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
-        scrollOffset -= (int) (delta * 10);
+        scrollOffset = (int) Math.max(0, Math.min(maxScroll(), scrollOffset - delta * 10));
+        applyScroll();
         return true;
     }
 
@@ -277,12 +330,24 @@ public class ConfigScreen extends Screen {
     public void render(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
         renderBackground(guiGraphics);
         int offset = scrollOffset();
-        guiGraphics.pose().pushPose();
-        guiGraphics.pose().translate(0, -offset, 0);
-        super.render(guiGraphics, mouseX, mouseY + offset, partialTick);
-        guiGraphics.pose().popPose();
+        // 裁剪内容区：标题与底部按钮带不被滚动内容覆盖
+        guiGraphics.enableScissor(0, 16, this.width, this.height - 32);
+        super.render(guiGraphics, mouseX, mouseY, partialTick);
+        guiGraphics.disableScissor();
         guiGraphics.drawCenteredString(this.font, this.title, this.width / 2, 5, 0xFFFFFF);
+        // 底部按钮区背景，避免滚动内容透出
+        guiGraphics.fill(0, this.height - 32, this.width, this.height, 0xC0101010);
+        renderFixedButtons(guiGraphics, mouseX, mouseY, partialTick);
         renderScrollBar(guiGraphics, offset);
+    }
+
+    /** 重绘固定在底部的保存/取消按钮（它们在 scissor 之外被裁剪掉了）。 */
+    private void renderFixedButtons(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
+        for (var renderable : this.renderables) {
+            if (renderable instanceof AbstractWidget widget && !scrollables.contains(widget)) {
+                widget.render(guiGraphics, mouseX, mouseY, partialTick);
+            }
+        }
     }
 
     private void renderScrollBar(GuiGraphics guiGraphics, int offset) {

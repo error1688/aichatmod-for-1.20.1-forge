@@ -20,11 +20,31 @@ public final class ApiCredentialsStore {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path FILE = Path.of("config", "dsassistant_credentials.json");
 
+    /** 简单缓存：仅当文件修改时间变化时才重新读盘。 */
+    private static Credentials cached;
+    private static long cachedMtime = -1;
+
     private ApiCredentialsStore() {
     }
 
-    /** 读取凭证；文件不存在时写入默认值并返回默认 URL + 空 Key。 */
+    /** 读取凭证；文件不存在时写入默认值并返回默认 URL + 空 Key。重复调用命中缓存。 */
     public static synchronized Credentials load() {
+        try {
+            long mtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
+            if (cached != null && mtime == cachedMtime) {
+                return cached;
+            }
+            Credentials credentials = loadFromDisk();
+            cached = credentials;
+            cachedMtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
+            return credentials;
+        } catch (IOException e) {
+            DsAssistantMod.LOGGER.error("读取 API 凭证失败，使用默认值", e);
+            return cached != null ? cached : new Credentials("", DEFAULT_API_URL);
+        }
+    }
+
+    private static Credentials loadFromDisk() {
         try {
             if (!Files.exists(FILE)) {
                 Credentials defaults = new Credentials("", DEFAULT_API_URL);
@@ -50,6 +70,8 @@ public final class ApiCredentialsStore {
         try {
             Files.createDirectories(FILE.getParent());
             Files.writeString(FILE, GSON.toJson(credentials));
+            cached = credentials;
+            cachedMtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
             if (ClientConfig.get().debug()) {
                 DsAssistantMod.LOGGER.info("API 凭证已保存: key 长度={}, url={}",
                         credentials.apiKey.length(), credentials.apiUrl);
