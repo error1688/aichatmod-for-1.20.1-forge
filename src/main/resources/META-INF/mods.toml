@@ -4,10 +4,9 @@ license="All rights reserved"
 
 [[mods]]
 modId="dsassistant"
-version="1.0.5"
+version="2.0.0"
 displayName="DS 助手"
-logoFile="e343c02ca99b735186a2b8e4602c0bdb.jpeg"
-credits="作者：error168"
+credits="原作者：error168，重构版本"
 authors="error168"
 description='''
 DS 助手是一个客户端模组，接入语言大模型 API（如 DeepSeek），为 Minecraft 聊天提供 AI 回复功能。

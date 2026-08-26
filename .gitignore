@@ -26,3 +26,8 @@ forge*changelog.txt
 
 .DS_Store
 **/.DS_Store
+
+# 本地构建日志
+build-log.txt
+run/
+
