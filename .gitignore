@@ -20,14 +20,14 @@ build
 # other
 eclipse
 run
+/run-data/
+/mcmodsrepo/
 
 # Files from Forge MDK
 forge*changelog.txt
+/changelog.txt
 
 .DS_Store
-**/.DS_Store
 
-# 本地构建日志
+# 鏈湴鏋勫缓鏃ュ織
 build-log.txt
-run/
-
