@@ -1,48 +1,84 @@
 package io.github.error1688.dsassistant.usage;
 
-import java.util.concurrent.atomic.AtomicLong;
+import com.google.gson.Gson;
+import io.github.error1688.dsassistant.config.SettingsStore;
 
-/**
- * 线程安全的 API 用量统计（请求次数与 token 消耗）。
- * 替代旧版非原子的 int 自增实现。单例访问：{@link #get()}。
- */
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.TreeMap;
+
+/** 所有持久化操作由请求工作线程执行。按本地日期统计实际 HTTP 尝试。 */
 public final class UsageTracker {
+    private final Path file;
+    private final Gson gson = new Gson();
+    private final Ledger ledger;
+    private volatile String summary = "今日暂无请求";
+    private volatile boolean writeFailed;
 
-    private static final UsageTracker INSTANCE = new UsageTracker();
-
-    private final AtomicLong totalRequests = new AtomicLong();
-    private final AtomicLong totalTokens = new AtomicLong();
-
-    private UsageTracker() {
+    public static final class Day {
+        public long requests, automatic, tokens, failures, retries;
     }
 
-    public static UsageTracker get() {
-        return INSTANCE;
+    private static final class Ledger {
+        TreeMap<String, Day> days = new TreeMap<>();
     }
 
-    public void incrementRequests() {
-        totalRequests.incrementAndGet();
+    public UsageTracker(Path dir) {
+        file = dir.resolve("dsassistant_usage.json");
+        Ledger saved;
+        try {
+            saved = Files.exists(file) ? gson.fromJson(Files.readString(file), Ledger.class) : new Ledger();
+            if (saved == null || saved.days == null || saved.days.containsValue(null)) throw new IOException();
+        } catch (IOException | RuntimeException e) {
+            saved = new Ledger();
+            writeFailed = true;
+        }
+        ledger = saved;
+        updateSummary();
     }
 
-    public void addTokens(long tokens) {
-        totalTokens.addAndGet(tokens);
+    public synchronized Day today() {
+        return ledger.days.computeIfAbsent(LocalDate.now().toString(), key -> new Day());
     }
 
-    public long totalRequests() {
-        return totalRequests.get();
+    public synchronized boolean begin(boolean automatic, int dailyLimit, boolean retry) {
+        Day current = today();
+        if (automatic && dailyLimit > 0 && (writeFailed || current.automatic >= dailyLimit)) return false;
+        current.requests++;
+        if (automatic) current.automatic++;
+        if (retry) current.retries++;
+        persist();
+        return true;
     }
 
-    public long totalTokens() {
-        return totalTokens.get();
+    public synchronized void finish(boolean success, long tokens) {
+        Day current = today();
+        if (!success) current.failures++;
+        current.tokens += Math.max(0L, tokens);
+        persist();
     }
 
-    public void reset() {
-        totalRequests.set(0);
-        totalTokens.set(0);
+    private void persist() {
+        while (ledger.days.size() > 31) ledger.days.pollFirstEntry();
+        if (!writeFailed) {
+            try {
+                SettingsStore.atomicWrite(file, gson.toJson(ledger));
+            } catch (IOException e) {
+                writeFailed = true;
+            }
+        }
+        updateSummary();
     }
 
-    /** 生成一行可展示的统计文本。 */
+    private void updateSummary() {
+        Day d = today();
+        summary = "今日请求 " + d.requests + "，自动 " + d.automatic + "，重试 " + d.retries
+                + "，失败 " + d.failures + "，已知 Token " + d.tokens;
+    }
+
     public String formatSummary() {
-        return "请求次数: " + totalRequests() + " | Token 消耗: " + totalTokens();
+        return summary + (writeFailed ? "（用量文件异常）" : "");
     }
 }

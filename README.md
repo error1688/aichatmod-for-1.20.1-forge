@@ -1,84 +1,46 @@
-# DS 助手 (DS Assistant)
+# DS Assistant 2.3.0
 
-一个 Minecraft 1.20.1 (Forge) 客户端模组：监听游戏聊天，调用 OpenAI 兼容接口
-（默认 DeepSeek）为其他玩家的消息生成 AI 回复。
+Minecraft Java 版 1.20.1 的纯客户端聊天助手。开发及构建环境为 Forge 47.4.6、JDK 17 和 Gradle 8.8。
 
-> 本仓库为重构版本（v2.0.0）：包名迁移至 `io.github.error1688.dsassistant`，
-> 按职责分层重组代码，修复了旧版的若干 Bug。**不兼容旧版配置文件**（见下方"配置"）。
+## 安装和首次使用
 
-## 功能
+1. 将 `dsassistant-2.3.0.jar` 放进当前游戏实例的 `mods` 目录，升级时移出旧版本。
+2. 按 **J** 或从模组列表打开配置。进入「模型」，填写完整的 OpenAI 兼容 Chat Completions 地址、API 密钥和模型名。默认地址为 `https://api.deepseek.com/chat/completions`，默认模型为 `deepseek-flash`。服务支持 `/models` 时可点击「获取模型列表」并逐个切换。点击「保存」后生效。
+3. 按 **H** 切换启用状态。设置页底部的 `<` 和 `>` 用于翻页。进入世界后，可在「回复规则」中为当前服务器或单人存档复制一份独立设置。服务凭据、人格定义、用量和并发设置全局共享。
+4. 输入 `/dsassistant ask 怎样获得蜂蜜` 进行本地显示的问答。回答来自所选模型服务。聊天信息、相关会话历史和填写的玩家备注会随请求发往该服务。使用自动回复前请核对服务器规则。
 
-- **两种回复模式**
-  - 自动回复：命中黑/白名单的玩家发言时自动请求 AI 并以你的身份回复
-  - 可点击回复：在聊天消息后追加 `[AI回复]` 按钮，点击才生成回复
-- **人格预设**：专业 MC 玩家 / 孙吧黄牌 / 猫娘 / 自定义提示词
-- **玩家名单**：白名单（仅这些玩家触发）或黑名单（忽略这些玩家）
-- **快捷键**（可在按键设置中修改）：`H` 开关模组，`J` 打开配置界面
-- **客户端命令**：
-  - `/dsassistant reply <player> <message>` —— 手动为某条消息请求 AI 回复
-  - `/dsassistant usage` —— 查看请求次数与 token 消耗
-- **配置界面**（J 键或模组菜单进入）：模式、人格、模型、名单、maxTokens / temperature 等
-- **用量统计**：请求次数和 token 消耗实时显示
+## 回复方式
 
-## 构建
+- **点击预览**为新安装的默认模式。打开聊天栏，点击玩家消息后的「AI 草稿」。生成后可以发送到公屏、编辑、重新生成或丢弃。只把实际提交发送的正文写入会话历史。
+- **点击即发**在点击按钮后生成并直接公开发送。**自动回复**在玩家和触发条件匹配后自动公开发送。手动 `reply` 在预览模式中生成草稿，在另外两种模式下直接发送。
+- 默认同时处理 2 个请求，最多排队 8 个。同一玩家的自动消息在 2 秒内合并，回复后冷却 10 秒。自动请求上限按本地自然日计算，每次重试计入次数。上限为 0 时不限次数。
+- 仅处理其他玩家的原生普通公聊。插件服可填入字面模板，例如 `[VIP] {player}: {message}`，玩家名需能在在线列表中找到。模板无法验证系统消息的真实发言人。白名单为空时无人触发。点击「译」会将所选正文发往模型，译文仅在本机显示。
+- 切换连接、保存配置或停用助手会取消待处理请求并使原有按钮和草稿失效。已提交给服务商的请求仍可能产生用量。
 
-要求 JDK 17+（Gradle 工具链会自动下载合适的 JDK）：
+## 客户端命令
 
-```bash
-./gradlew build
-```
-
-产物位于 `build/libs/`。开发环境可用 `./gradlew runClient` 启动测试客户端。
-
-## 配置
-
-| 文件 | 内容 |
+| 命令 | 用途 |
 | --- | --- |
-| `config/dsassistant-client.toml` | 模组开关、模式、人格、名单等 |
-| `config/dsassistant_credentials.json` | `apiKey` 与 `apiUrl`（默认 DeepSeek 接口地址） |
+| `/dsassistant ask <问题>` | 个人问答，支持接着上一轮提问 |
+| `/dsassistant reply <玩家> <消息>` | 根据指定发言生成回复 |
+| `/dsassistant item` | 查看主手物品的名称与注册 ID，并请求模型说明用途 |
+| `/dsassistant recipe [物品 ID 或完整名称]` | 在本地查询当前世界同步的静态配方，省略参数时查主手物品。每次最多显示 5 条，材料栏列出最多 3 个候选示例 |
+| `/dsassistant history [玩家]` | 查看最近 10 轮对话，省略玩家名时查看个人会话 |
+| `/dsassistant clear [玩家]` | 清除选定会话并取消相关请求 |
+| `/dsassistant cancel` | 取消全部请求并丢弃草稿 |
+| `/dsassistant model [模型名]` | 查看或切换当前规则使用的模型 |
+| `/dsassistant usage` | 查看当天请求、失败、重试和服务返回的 Token 数 |
 
-**API Key 请勿泄露给他人**；该文件不会被上传，但请避免截图/分享。
+## 配置和记忆
 
-## 代码结构
+- `config/dsassistant-client.toml` 保存开关、规则、人格、分服配置、玩家备注。`config/dsassistant_credentials.json` 明文保存各服务地址与密钥。升级 v2 时自动保留旧设置，在原文件旁创建 `.v2.bak` 备份。凭据文件和对应备份都应留在本机。
+- 「人格」支持新建、复制、编辑、按玩家绑定。导入和导出共用 `config/dsassistant_persona.json`，导出覆盖该文件，内容仅含名称和提示词。导入时需使用不同的名称。
+- 会话按服务器、玩家 UUID 和人格隔离，手动指定离线玩家时使用玩家名。会话保存在内存中，最多保留最近访问的 128 个会话。重启游戏清空会话。玩家备注按服务器和玩家名持久保存。「记忆」页可以逐轮查看原文并修改回答，修改回答和清除会话立即生效。
+- `config/dsassistant_usage.json` 保留最近 31 个有记录日期的统计。模型列表和本地配方查询不计入对话请求。
 
-```
-io.github.error1688.dsassistant
-├── DsAssistantMod          主入口（注册配置）
-├── ai                      AI 调用层
-│   ├── AiChatService       HTTP 客户端、请求组装、重试、响应解析
-│   ├── AiResult            成功/失败结果值对象
-│   ├── ChatMessage         对话历史消息（record）
-│   ├── ConversationHistory 有界线程安全历史
-│   └── Personality         人格预设与内置提示词
-├── chat                    聊天交互层
-│   ├── AiReplySender       统一的回复投递出口（发公屏 or 报错提示）
-│   ├── ChatListener        聊天事件处理 + 名单过滤
-│   └── ReplyMode           自动回复 / 可点击回复
-├── command                 /dsassistant 命令
-├── config                  TOML 配置 + 凭证存储
-├── ui                      配置界面 + 快捷键
-└── usage                   用量统计
-```
+## 从源码构建
 
-## 重构要点（相对 v1.x）
-
-1. **修复死回调**：旧版 `AIHandler.requestAIResponse` 的 callback 从未被调用，
-   `ChatListener`/命令里传入的回复逻辑全是死代码；现在回调保证在主线程执行且必然被调用。
-2. **统一投递路径**："发送到公屏还是显示错误" 只在 `AiReplySender` 一处决定；
-   删除了散落三处的重复逻辑和全局 `sendingAIResponse` 标志位
-   （自己发言的回显改由本地玩家名过滤，无竞态）。
-3. **线程安全**：用量统计改用 `AtomicLong`；对话历史改为结构化 record +
-   同步的有界队列，替代脆弱的 `"role:content"` 字符串拼接。
-4. **HTTP 升级**：`HttpURLConnection` → `java.net.http.HttpClient`（守护线程池、超时、失败重试）。
-5. **凭证合并存储**：两个几乎相同的 txt 存储类合并为一个 JSON 存储。
-6. **配置界面重写**：保存时直接读取控件状态，不再解析按钮文字；
-   新增 maxTokens / temperature 输入框；滚动范围按实际内容计算。
-7. **杂项清理**：包名规范化、移除打进 jar 的无用图片资源、日志统一。
-
-## 截图
-
-<img width="1708" height="960" alt="2026-02-20_16 41 40" src="https://github.com/user-attachments/assets/b451e4bb-1af8-4df6-be51-8c6b513342d0" />
-<img width="1708" height="960" alt="2026-02-20_16 41 45" src="https://github.com/user-attachments/assets/183832b0-fa7b-41b7-8f69-19b2cf613707" />
+使用 JDK 17，在工程根目录执行 `./gradlew test build`，Windows 使用 `gradlew.bat test build`。首次构建会下载 Gradle、Forge 和 Minecraft 依赖。产物位于 `build/libs/dsassistant-2.3.0.jar`。执行 `./gradlew runClient` 可启动开发客户端。HTTP 测试使用回环地址上的临时服务。
 
 ## 许可
 

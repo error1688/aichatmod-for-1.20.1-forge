@@ -1,368 +1,319 @@
 package io.github.error1688.dsassistant.ui;
 
-import io.github.error1688.dsassistant.DsAssistantMod;
+import io.github.error1688.dsassistant.ai.AiChatService;
 import io.github.error1688.dsassistant.ai.Personality;
-import io.github.error1688.dsassistant.chat.ReplyMode;
-import io.github.error1688.dsassistant.config.ApiCredentialsStore;
-import io.github.error1688.dsassistant.config.ClientConfig;
-import io.github.error1688.dsassistant.usage.UsageTracker;
-import net.minecraft.ChatFormatting;
-import net.minecraft.Util;
+import io.github.error1688.dsassistant.chat.*;
+import io.github.error1688.dsassistant.chat.ReplyCoordinator.Target;
+import io.github.error1688.dsassistant.config.*;
+import io.github.error1688.dsassistant.config.ApiCredentialsStore.Credentials;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.AbstractWidget;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.Checkbox;
-import net.minecraft.client.gui.components.CycleButton;
-import net.minecraft.client.gui.components.EditBox;
-import net.minecraft.client.gui.components.StringWidget;
+import net.minecraft.client.gui.components.*;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.Style;
+import net.minecraft.util.FormattedCharSequence;
+import java.io.IOException;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.*;
 
-import java.io.File;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.IdentityHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.function.BiConsumer;
-import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.stream.Collectors;
-
-/**
- * 模组配置界面。
- *
- * <p>与旧版的关键差异：所有控件直接持有状态，保存时从
- * {@link CycleButton#getValue()} / {@link EditBox#getValue()} 等读取，
- * 不再解析按钮文字；新增了 maxTokens 与 temperature 的输入框；
- * 滚动范围按实际内容高度计算，不再硬编码。</p>
- */
-public class ConfigScreen extends Screen {
-
-    private static final int ROW_HEIGHT = 25;
-    private static final int CONTROL_WIDTH = 400;
-    private static final int TOP_MARGIN = 20;
-
+public final class ConfigScreen extends Screen {
+    private static final String[] TABS = {"回复规则", "模型", "人格", "记忆", "用量"};
+    private static final String[] TRIGGERS = {"全部消息", "提及我", "关键词", "提及或关键词"};
     private final Screen parent;
-    private final ClientConfig config = ClientConfig.get();
-
-    /** 随滚动条平移的控件及其布局基准 Y（滚动时直接改写控件 Y，保证命中检测一致）。 */
-    private final List<AbstractWidget> scrollables = new ArrayList<>();
-    private final Map<AbstractWidget, Integer> baseY = new IdentityHashMap<>();
-
-    /** init 期间逐行下移的游标；init 结束后即内容总高度。 */
-    private int layoutY = TOP_MARGIN;
-    private int contentHeight;
-    private int scrollOffset;
-
-    // 控件（init 中创建）
-    private EditBox modelBox;
-    private EditBox customPromptBox;
-    private EditBox playerListBox;
-    private EditBox maxTokensBox;
-    private EditBox temperatureBox;
-    private CycleButton<Boolean> enabledButton;
-    private CycleButton<ReplyMode> modeButton;
-    private CycleButton<Personality> personalityButton;
-    private CycleButton<Boolean> listTypeButton;
-    private CycleButton<Boolean> autoReplyButton;
-    private Checkbox debugCheckbox;
-    private StringWidget usageTextWidget;
+    private final Assistant app = Assistant.INSTANCE;
+    private final ClientConfig config = app.config().copy();
+    private final String server = app.server();
+    private final List<Runnable> rows = new ArrayList<>();
+    private final List<Runnable> labels = new ArrayList<>();
+    private final Map<String, String> invalid = new HashMap<>();
+    private final List<EditBox> fields = new ArrayList<>();
+    private int tab, page, left, span, y, turn;
+    private String status = "";
+    private String newName = "";
+    private String player = "";
+    private Target selected = Target.SELF;
+    private String answer = "";
+    private String question = "";
+    private String selectedPersona = config.rules(server).personality;
+    private List<String> models = List.of();
+    private boolean loading;
+    private GuiGraphics canvas;
 
     public ConfigScreen(Screen parent) {
-        super(Component.literal("DS 助手配置"));
+        super(Component.literal("DS Assistant"));
         this.parent = parent;
+        loadTurn();
+    }
+    private ClientConfig.Rules rules() { return config.rules(server); }
+    private static Component text(String s) { return Component.literal(s); }
+    private String on(boolean value) { return value ? "开启" : "关闭"; }
+    private String personaName(String id) {
+        for (var p : Personality.values()) if (id.equals(p.name())) return p.displayName();
+        return id;
+    }
+    private <T> T next(Collection<T> choices, T current) {
+        List<T> values = List.copyOf(choices);
+        return values.get((values.indexOf(current) + 1) % values.size());
+    }
+    private void refresh() { rebuildWidgets(); }
+    private void change(Runnable action) {
+        if (!invalid.isEmpty()) { status = "请修正数值后继续"; return; }
+        status = "";
+        action.run();
+        refresh();
+    }
+    private Button button(int x, int top, int w, String name, Runnable action) {
+        var button = Button.builder(text(font.plainSubstrByWidth(name, w - 8)), b -> action.run())
+                .bounds(x, top, w, 20).build();
+        if (font.width(name) > w - 8) button.setTooltip(Tooltip.create(text(name)));
+        return addRenderableWidget(button);
+    }
+    private void label(String title, int x, int top, int w) {
+        String clipped = font.plainSubstrByWidth(title, w);
+        labels.add(() -> canvas.drawString(font, clipped, x, top + 6, 0xE0E6EC));
+    }
+    private void line(String title) { rows.add(() -> label(title, left, y, span)); }
+    private void pair(String first, Runnable a, String second, Runnable b) {
+        rows.add(() -> {
+            button(left, y, span / 2 - 2, first, () -> change(a));
+            button(left + span / 2 + 2, y, span / 2 - 2, second, () -> change(b));
+        });
+    }
+    private void action(String name, Runnable task) {
+        rows.add(() -> button(left, y, span, name, () -> change(task)));
+    }
+    private void input(String title, String value, int limit, Consumer<String> setter) {
+        rows.add(() -> {
+            int offset = Math.min(112, span / 3);
+            label(title, left, y, offset - 4);
+            var box = new EditBox(font, left + offset, y + 1, span - offset - 1, 18, text(title));
+            box.setMaxLength(Math.max(value.length(), limit));
+            if (title.equals("API 密钥")) box.setFormatter((s, start) -> FormattedCharSequence.forward("*".repeat(s.length()), Style.EMPTY));
+            box.setValue(invalid.getOrDefault(title, value));
+            box.setResponder(s -> {
+                try {
+                    setter.accept(s);
+                    invalid.remove(title);
+                    box.setTextColor(0xFFFFFF);
+                } catch (NumberFormatException e) {
+                    invalid.put(title, s);
+                    box.setTextColor(0xFF8080);
+                }
+            });
+            fields.add(addRenderableWidget(box));
+        });
+    }
+    private void number(String title, int value, IntConsumer update) {
+        input(title, Integer.toString(value), 7, s -> update.accept(Integer.parseInt(s)));
     }
 
-    @Override
-    protected void init() {
-        this.layoutY = TOP_MARGIN;
-        this.scrollables.clear();
-        this.baseY.clear();
-        this.scrollOffset = 0;
-        int x = this.width / 2 - CONTROL_WIDTH / 2;
-
-        enabledButton = addBooleanCycle(x, "模组状态", config.enabled());
-        modeButton = addEnumCycle(x, "模式", ReplyMode.values(), config.mode(), ReplyMode::displayName);
-        addInfoLine(x, describeCredentials());
-
-        addButtonRow(x, "打开配置文件夹", () -> openConfigFolder());
-        addHintLine(x, "提示：API Key 和 URL 请编辑 config/dsassistant_credentials.json");
-
-        modelBox = addEditBox(x, "模型名称", config.model(), null);
-
-        personalityButton = addCycleButton(x, "人格", Personality.values(), config.personality(),
-                (Function<Personality, String>) Personality::displayName,
-                (btn, personality) -> customPromptBox.setVisible(personality.isCustom()));
-        customPromptBox = addEditBox(x, "自定义提示词（人格为“自定义”时生效）", config.customPrompt(), null);
-        updateCustomPromptVisibility(config.personality());
-
-        playerListBox = addEditBox(x, "玩家名单（用逗号分隔）",
-                String.join(",", config.playerListValue().get()), null);
-
-        listTypeButton = addBooleanCycle(x, "名单类型", config.listIsWhitelist());
-        autoReplyButton = addBooleanCycle(x, "自动回复", config.autoReplyEnabled());
-
-        maxTokensBox = addEditBox(x, "最大 Token 数 (1 - 2000)", String.valueOf(config.maxTokens()),
-                box -> box.setFilter(s -> s.matches("\\d*")));
-        temperatureBox = addEditBox(x, "温度 (0.0 - 2.0)", String.valueOf(config.temperature()),
-                box -> box.setFilter(s -> s.matches("\\d*\\.?\\d*")));
-
-        int checkboxY = takeRow();
-        debugCheckbox = new Checkbox(x, checkboxY, 20, 20, Component.literal("调试模式"), config.debug());
-        track(debugCheckbox, checkboxY);
-        addRenderableWidget(debugCheckbox);
-
-        int usageY = takeRow();
-        usageTextWidget = new StringWidget(Component.literal(UsageTracker.get().formatSummary()), this.font);
-        usageTextWidget.setPosition(x, usageY);
-        track(usageTextWidget, usageY);
-        usageTextWidget.setWidth(CONTROL_WIDTH);
-        addRenderableWidget(usageTextWidget);
-
-        // 底部：保存 / 取消（固定在屏幕底端，不随滚动平移）
-        int bottomY = this.height - 28;
-        addRenderableWidget(Button.builder(Component.literal("保存"), btn -> {
-                save();
-                onClose();
-            }).bounds(x, bottomY, CONTROL_WIDTH / 2 - 5, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("取消"), btn -> onClose())
-                .bounds(x + CONTROL_WIDTH / 2 + 5, bottomY, CONTROL_WIDTH / 2 - 5, 20).build());
-
-        contentHeight = layoutY + 10;
-        applyScroll();
-    }
-
-    // ------------------------------------------------------------------
-    // 布局辅助
-    // ------------------------------------------------------------------
-
-    private int takeRow() {
-        int y = layoutY;
-        layoutY += ROW_HEIGHT;
-        return y;
-    }
-
-    /** 登记一个随滚动平移的控件及其基准 Y。 */
-    private void track(AbstractWidget widget, int y) {
-        scrollables.add(widget);
-        baseY.put(widget, y);
-    }
-
-    /** 按当前 scrollOffset 改写所有滚动控件的实际 Y，保证命中检测与渲染一致。 */
-    private void applyScroll() {
-        int offset = scrollOffset();
-        for (AbstractWidget widget : scrollables) {
-            int y = baseY.get(widget) - offset;
-            widget.setY(y);
-            // 滚出可视区的控件屏蔽输入（渲染由 scissor 裁剪）
-            widget.active = y >= 16 - 2 && y + widget.getHeight() <= this.height - 32 + 2;
+    @Override protected void init() {
+        rows.clear();
+        fields.clear();
+        labels.clear();
+        span = Math.min(420, width - 20);
+        left = (width - span) / 2;
+        int cell = span / TABS.length;
+        for (int i = 0; i < TABS.length; i++) {
+            int index = i;
+            button(left + i * cell, 25, cell - 2, TABS[i], () -> change(() -> {
+                tab = index;
+                page = 0;
+                newName = "";
+            })).active = i != tab;
         }
-    }
-
-    private CycleButton<Boolean> addBooleanCycle(int x, String label, boolean initial) {
-        Boolean[] values = initial ? new Boolean[]{true, false} : new Boolean[]{false, true};
-        return addCycleButton(x, label, values, initial, value -> value ? "开启" : "关闭", null);
-    }
-
-    private <T extends Enum<T>> CycleButton<T> addEnumCycle(int x, String label, T[] values, T initial,
-                                                            Function<T, String> text) {
-        return addCycleButton(x, label, values, initial, text, null);
-    }
-
-    @SuppressWarnings("unchecked")
-    private <T> CycleButton<T> addCycleButton(int x, String label, Object values, T initial,
-                                              Function<T, String> text,
-                                              BiConsumer<CycleButton<T>, T> onChange) {
-        CycleButton.Builder<T> builder = CycleButton.<T>builder(value -> Component.literal(text.apply(value)))
-                .withValues((T[]) values)
-                .withInitialValue(initial)
-                .displayOnlyValue();
-        int y = takeRow();
-        CycleButton<T> button = onChange == null
-                ? builder.create(x, y, CONTROL_WIDTH, 20, Component.literal(label + ": "), (btn, value) -> { })
-                : builder.create(x, y, CONTROL_WIDTH, 20, Component.literal(label + ": "), onChange::accept);
-        track(button, y);
-        addRenderableWidget(button);
-        return button;
-    }
-
-    private EditBox addEditBox(int x, String hint, String initial, Consumer<EditBox> customizer) {
-        int y = takeRow();
-        EditBox box = new EditBox(this.font, x, y, CONTROL_WIDTH, 20, Component.literal(hint));
-        track(box, y);
-        box.setValue(initial);
-        box.setMaxLength(Integer.MAX_VALUE);
-        if (customizer != null) {
-            customizer.accept(box);
+        switch (tab) {
+            case 0 -> replyRules();
+            case 1 -> modelSettings();
+            case 2 -> personas();
+            case 3 -> memory();
+            case 4 -> usage();
         }
-        addRenderableWidget(box);
-        return box;
-    }
-
-    private void addInfoLine(int x, String text) {
-        StringWidget widget = new StringWidget(Component.literal(text), this.font);
-        int y = takeRow();
-        widget.setPosition(x, y);
-        track(widget, y);
-        widget.setWidth(CONTROL_WIDTH);
-        widget.setColor(0xFFAAAAAA);
-        addRenderableWidget(widget);
-    }
-
-    private void addButtonRow(int x, String text, Runnable action) {
-        int y = takeRow();
-        Button button = Button.builder(Component.literal(text), btn -> action.run())
-                .bounds(x, y, CONTROL_WIDTH, 20)
-                .build();
-        track(button, y);
-        addRenderableWidget(button);
-    }
-
-    private void addHintLine(int x, String text) {
-        StringWidget widget = new StringWidget(Component.literal(text).withStyle(ChatFormatting.GRAY), this.font);
-        int y = takeRow();
-        widget.setPosition(x, y);
-        track(widget, y);
-        widget.setWidth(CONTROL_WIDTH);
-        addRenderableWidget(widget);
-    }
-
-    private void updateCustomPromptVisibility(Personality personality) {
-        if (customPromptBox != null) {
-            customPromptBox.setVisible(personality.isCustom());
+        int perPage = Math.max(1, (height - 102) / 24);
+        int pages = Math.max(1, (rows.size() + perPage - 1) / perPage);
+        page = Math.min(page, pages - 1);
+        y = 52;
+        for (int i = page * perPage; i < Math.min(rows.size(), (page + 1) * perPage); i++) {
+            rows.get(i).run();
+            y += 24;
         }
+        int bottom = height - 27;
+        button(left, bottom, 25, "<", () -> change(() -> page--)).active = page > 0;
+        label((page + 1) + " / " + pages, left + 33, bottom, 44);
+        button(left + 78, bottom, 25, ">", () -> change(() -> page++)).active = page + 1 < pages;
+        int w = (span - 116) / 2;
+        button(left + span - w * 2 - 4, bottom, w, "取消", this::onClose);
+        button(left + span - w, bottom, w, "保存", this::save).active = !app.loadFailed();
     }
-
-    private String describeCredentials() {
-        ApiCredentialsStore.Credentials credentials = ApiCredentialsStore.load();
-        String key = credentials.apiKey();
-        String keyDisplay = key.isEmpty()
-                ? "（未设置）"
-                : key.length() > 10 ? key.substring(0, 10) + "..." + key.substring(key.length() - 4) : key;
-        String url = credentials.apiUrl();
-        String urlDisplay = url.length() > 40 ? url.substring(0, 40) + "..." : url;
-        return "API Key: " + keyDisplay + " | URL: " + urlDisplay;
+    private void replyRules() {
+        var r = rules();
+        pair("助手 · " + on(config.enabled), () -> config.enabled = !config.enabled,
+                "模式 · " + r.mode.displayName(), () -> r.mode = next(List.of(ReplyMode.values()), r.mode));
+        if (!server.isBlank()) action(config.servers.containsKey(server) ? "使用本服规则 · 点击恢复全局" : "使用全局规则 · 点击为本服单独设置", () -> {
+            if (config.servers.containsKey(server)) config.servers.remove(server);
+            else config.override(server);
+            models = List.of();
+            selectedPersona = rules().personality;
+        });
+        pair("自动回复 · " + on(r.autoReplyEnabled), () -> r.autoReplyEnabled = !r.autoReplyEnabled,
+                TRIGGERS[r.trigger.ordinal()], () -> r.trigger = next(List.of(ClientConfig.Trigger.values()), r.trigger));
+        input("关键词（逗号）", r.keywords, 512, s -> r.keywords = s);
+        action(r.listIsWhitelist ? "白名单 · 仅允许列表内的玩家" : "黑名单 · 忽略列表内的玩家", () -> r.listIsWhitelist = !r.listIsWhitelist);
+        input("玩家（逗号）", String.join(",", r.playerList), 2048,
+                s -> r.playerList = Arrays.stream(s.split("[,，]")).map(String::strip).filter(v -> !v.isBlank()).toList());
+        input("插件聊天格式", r.template, 256, s -> r.template = s);
+        line("示例  [VIP] {player}: {message}   留空仅处理原生聊天");
+        input("翻译目标语言", r.language, 48, s -> r.language = s);
+        number("合并秒数", r.mergeSeconds, n -> r.mergeSeconds = n);
+        number("冷却秒数", r.cooldown, n -> r.cooldown = n);
+        number("同时请求数", config.parallel, n -> config.parallel = n);
+        number("排队上限", config.queueSize, n -> config.queueSize = n);
+        action("调试日志 · " + on(config.debug), () -> config.debug = !config.debug);
     }
-
-    // ------------------------------------------------------------------
-    // 保存
-    // ------------------------------------------------------------------
-
-    private void save() {
-        config.enabledValue().set(enabledButton.getValue());
-        config.modeValue().set(modeButton.getValue());
-        config.modelValue().set(modelBox.getValue().trim());
-        config.personalityValue().set(personalityButton.getValue());
-        config.customPromptValue().set(customPromptBox.getValue().trim());
-
-        List<String> players = Arrays.stream(playerListBox.getValue().split(","))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .collect(Collectors.toList());
-        config.playerListValue().set(players);
-        config.listIsWhitelistValue().set(listTypeButton.getValue());
-        config.autoReplyEnabledValue().set(autoReplyButton.getValue());
-
-        config.maxTokensValue().set(parseInRange(maxTokensBox.getValue(), config.maxTokens(), 1, 2000));
-        config.temperatureValue().set(parseDoubleInRange(temperatureBox.getValue(), config.temperature(), 0.0, 2.0));
-
-        config.debugValue().set(debugCheckbox.selected());
-        config.save();
-        DsAssistantMod.LOGGER.info("DS 助手配置已保存");
-    }
-
-    /** 解析整数并夹取到 [min, max]；解析失败回退到 fallback。 */
-    private static int parseInRange(String input, int fallback, int min, int max) {
-        try {
-            return Math.max(min, Math.min(max, Integer.parseInt(input.trim())));
-        } catch (NumberFormatException e) {
-            DsAssistantMod.LOGGER.warn("无效的数值输入 \"{}\"，保留原值 {}", input, fallback);
-            return Math.max(min, Math.min(max, fallback));
-        }
-    }
-
-    /** 解析小数并夹取到 [min, max]；解析失败回退到 fallback。 */
-    private static double parseDoubleInRange(String input, double fallback, double min, double max) {
-        try {
-            return Math.max(min, Math.min(max, Double.parseDouble(input.trim())));
-        } catch (NumberFormatException e) {
-            DsAssistantMod.LOGGER.warn("无效的小数输入 \"{}\"，保留原值 {}", input, fallback);
-            return Math.max(min, Math.min(max, fallback));
-        }
-    }
-
-    private void openConfigFolder() {
-        File configDir = new File("config");
-        if (!configDir.exists() && !configDir.mkdirs()) {
-            DsAssistantMod.LOGGER.error("无法创建 config 文件夹");
-            return;
-        }
-        Util.getPlatform().openFile(configDir);
-    }
-
-    // ------------------------------------------------------------------
-    // 滚动与渲染
-    // ------------------------------------------------------------------
-
-    @Override
-    public void tick() {
-        super.tick();
-        usageTextWidget.setMessage(Component.literal(UsageTracker.get().formatSummary()));
-    }
-
-    private int maxScroll() {
-        return Math.max(0, contentHeight - this.height);
-    }
-
-    private int scrollOffset() {
-        return Math.max(0, Math.min(maxScroll(), scrollOffset));
-    }
-
-    @Override
-    public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
-        scrollOffset = (int) Math.max(0, Math.min(maxScroll(), scrollOffset - delta * 10));
-        applyScroll();
-        return true;
-    }
-
-    @Override
-    public void render(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
-        renderBackground(guiGraphics);
-        int offset = scrollOffset();
-        // 裁剪内容区：标题与底部按钮带不被滚动内容覆盖
-        guiGraphics.enableScissor(0, 16, this.width, this.height - 32);
-        super.render(guiGraphics, mouseX, mouseY, partialTick);
-        guiGraphics.disableScissor();
-        guiGraphics.drawCenteredString(this.font, this.title, this.width / 2, 5, 0xFFFFFF);
-        // 底部按钮区背景，避免滚动内容透出
-        guiGraphics.fill(0, this.height - 32, this.width, this.height, 0xC0101010);
-        renderFixedButtons(guiGraphics, mouseX, mouseY, partialTick);
-        renderScrollBar(guiGraphics, offset);
-    }
-
-    /** 重绘固定在底部的保存/取消按钮（它们在 scissor 之外被裁剪掉了）。 */
-    private void renderFixedButtons(GuiGraphics guiGraphics, int mouseX, int mouseY, float partialTick) {
-        for (var renderable : this.renderables) {
-            if (renderable instanceof AbstractWidget widget && !scrollables.contains(widget)) {
-                widget.render(guiGraphics, mouseX, mouseY, partialTick);
+    private void modelSettings() {
+        var r = rules();
+        var credentials = config.service(r);
+        action("服务 · " + r.service + "  >", () -> {
+            r.service = next(config.services.keySet(), r.service);
+            models = List.of();
+        });
+        input("接口完整地址", credentials.apiUrl, 2048, s -> { credentials.apiUrl = s; models = List.of(); });
+        input("API 密钥", credentials.apiKey, 4096, s -> credentials.apiKey = s);
+        input("模型名称", r.model, 256, s -> r.model = s);
+        pair(loading ? "正在获取…" : "获取模型列表", this::fetchModels,
+                "下一个模型 (" + models.size() + ")", () -> {
+                    if (!models.isEmpty()) r.model = next(models, r.model);
+                    else status = "请先获取模型列表";
+                });
+        number("最大 Token", r.maxTokens, n -> r.maxTokens = n);
+        input("温度 0~2", Double.toString(r.temperature), 8, s -> r.temperature = Double.parseDouble(s));
+        input("新服务名", newName, 48, s -> newName = s);
+        action("新建并切换服务", () -> {
+            String name = newName.strip();
+            if (name.isBlank() || config.services.putIfAbsent(name, new Credentials()) != null) {
+                status = "请填写未使用的服务名";
+                return;
             }
-        }
+            r.service = name;
+            r.model = "deepseek-flash";
+            models = List.of();
+            newName = "";
+            page = 0;
+        });
     }
-
-    private void renderScrollBar(GuiGraphics guiGraphics, int offset) {
-        int maxScroll = maxScroll();
-        if (maxScroll <= 0) {
-            return;
-        }
-        int trackHeight = this.height - 40;
-        int barHeight = Math.max(10, (int) ((float) this.height / contentHeight * trackHeight));
-        int barY = (int) ((float) offset / maxScroll * (trackHeight - barHeight));
-        guiGraphics.fill(this.width - 6, 20 + barY, this.width - 2, 20 + barY + barHeight, 0xFFAAAAAA);
+    private void fetchModels() {
+        if (loading) return;
+        AiChatService.Endpoint endpoint;
+        try { endpoint = AiChatService.Endpoint.of(config, rules()); }
+        catch (IllegalArgumentException e) { status = "请检查接口地址"; return; }
+        loading = true;
+        CompletableFuture.supplyAsync(() -> {
+            try { return app.service.models(endpoint); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return List.<String>of(); }
+            catch (IOException | RuntimeException e) { return List.<String>of(); }
+        }).thenAcceptAsync(result -> {
+            loading = false;
+            if (minecraft.screen != this) return;
+            var credentials = config.service(rules());
+            if (credentials.apiUrl.strip().equals(endpoint.url().toString()) && credentials.apiKey.strip().equals(endpoint.key())) {
+                models = result;
+                status = result.isEmpty() ? "获取失败或列表为空，请检查接口和密钥" : "已获取 " + result.size() + " 个模型，点击下一个模型切换";
+            }
+            refresh();
+        }, minecraft);
     }
-
-    @Override
-    public void onClose() {
-        this.minecraft.setScreen(parent);
+    private void personas() {
+        var r = rules();
+        action("编辑人格 · " + personaName(selectedPersona) + "  >", () -> selectedPersona = next(config.personas.keySet(), selectedPersona));
+        pair("使用此人格", () -> r.personality = selectedPersona, "编辑提示词", () -> openEditor("提示词", config.personas.get(selectedPersona),
+                s -> config.personas.put(selectedPersona, s)));
+        line("当前使用  " + personaName(r.personality));
+        input("新人格名", newName, 48, s -> newName = s);
+        pair("新建", () -> createPersona("你是一个友好的助手。"), "复制当前人格", () -> createPersona(config.personas.get(selectedPersona)));
+        pair("导入人格文件", () -> {
+            try { selectedPersona = app.exchange.importPersona(config); status = "已导入，保存后生效"; }
+            catch (IOException | RuntimeException e) { status = "请检查人格文件和名称是否重复"; }
+        }, "导出当前人格", () -> {
+            try { app.exchange.exportPersona(config, selectedPersona); status = "已导出当前人格"; }
+            catch (IOException e) { status = "导出失败"; }
+        });
+        line("导入和导出  config/dsassistant_persona.json");
+        input("绑定玩家名", player, 16, s -> player = s);
+        pair("绑定此人格", () -> {
+            if (player.isBlank()) status = "请输入玩家名";
+            else r.bindings.put(player.strip().toLowerCase(Locale.ROOT), selectedPersona);
+        }, "解除绑定", () -> r.bindings.remove(player.strip().toLowerCase(Locale.ROOT)));
+        r.bindings.forEach((key, value) -> line(key + "  ·  " + personaName(value)));
+    }
+    private void createPersona(String prompt) {
+        String name = newName.strip();
+        if (name.isBlank() || config.personas.putIfAbsent(name, prompt) != null) { status = "请填写未使用的人格名"; return; }
+        selectedPersona = name;
+        newName = "";
+        page = 0;
+    }
+    private void openEditor(String title, String original, Consumer<String> save) {
+        minecraft.setScreen(new TextEditor(this, title, original, save));
+    }
+    private void loadTurn() {
+        var history = app.queue.history(selected);
+        turn = Math.min(Math.max(0, turn), Math.max(0, history.size() / 2 - 1));
+        question = history.isEmpty() ? "" : history.get(turn * 2).content();
+        answer = history.isEmpty() ? "" : history.get(turn * 2 + 1).content();
+    }
+    private void memory() {
+        input("空白为自己", player, 16, s -> player = s);
+        action("读取会话 · 当前为 " + selected.name(), () -> {
+            selected = app.target(player.strip());
+            turn = 0;
+            loadTurn();
+        });
+        if (!selected.equals(Target.SELF)) {
+            input("玩家备注", config.note(server, selected.name()), 512, value -> config.notes.computeIfAbsent(server, k -> new LinkedHashMap<>())
+                    .put(selected.name().toLowerCase(Locale.ROOT), value));
+        }
+        if (question.isEmpty()) { line("此会话暂无记录"); return; }
+        pair("上一轮", () -> { turn--; loadTurn(); }, "下一轮", () -> { turn++; loadTurn(); });
+        action("第 " + (turn + 1) + " 轮 · 查看原文", () -> openEditor("原文", question, null));
+        action("查看或修改回答", () -> openEditor("回答 · 确认后立即生效", answer, value -> {
+            var history = app.queue.history(selected);
+            if (history.size() > turn * 2 + 1 && question.equals(history.get(turn * 2).content())
+                    && answer.equals(history.get(turn * 2 + 1).content())) {
+                app.queue.edit(selected, turn, value);
+                answer = value;
+            } else status = "会话已更新，请重新读取";
+        }));
+        action("立即清除该会话", () -> { app.queue.clear(selected); loadTurn(); });
+    }
+    private void usage() {
+        line(app.usage.formatSummary());
+        line("待处理请求  " + app.queue.pending());
+        number("每日自动上限", config.dailyLimit, n -> config.dailyLimit = n);
+        line("0 表示不限，自动重试也计入次数");
+        action("立即取消全部请求和草稿", app.queue::cancel);
+    }
+    private void save() {
+        if (!invalid.isEmpty()) { status = "请检查填写的数字"; return; }
+        if (!server.equals(app.server())) { status = "世界已切换，请重新打开设置"; return; }
+        try {
+            app.save(config);
+            onClose();
+        } catch (IllegalArgumentException e) { status = e.getMessage(); }
+        catch (IOException | RuntimeException e) { status = "保存失败，请检查配置内容和目录权限"; }
+    }
+    @Override public void tick() { fields.forEach(EditBox::tick); }
+    @Override public void onClose() { minecraft.setScreen(parent); }
+    @Override public void render(GuiGraphics g, int mx, int my, float delta) {
+        renderBackground(g);
+        g.fill(left - 7, 3, left + span + 7, height - 2, 0xD0111922);
+        String scope = server.isBlank() ? "全局" : server + (config.servers.containsKey(server) ? " · 独立规则" : " · 全局规则");
+        g.drawCenteredString(font, font.plainSubstrByWidth("DS Assistant   /   " + scope, span), width / 2, 10, 0x88E8DC);
+        canvas = g;
+        labels.forEach(Runnable::run);
+        canvas = null;
+        String message = app.loadFailed() ? "配置读取失败，请修复文件并重启" : status;
+        g.drawCenteredString(font, font.plainSubstrByWidth(message, span), width / 2, height - 41, 0xFFE29B);
+        super.render(g, mx, my, delta);
     }
 }

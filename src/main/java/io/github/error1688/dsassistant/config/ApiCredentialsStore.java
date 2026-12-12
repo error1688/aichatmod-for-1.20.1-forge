@@ -1,97 +1,64 @@
 package io.github.error1688.dsassistant.config;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import io.github.error1688.dsassistant.DsAssistantMod;
+import com.google.gson.*;
+import java.net.URI;
+import java.util.*;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-
-/**
- * API 凭证存储：API Key 与接口地址统一保存在一个 JSON 文件中，
- * 替代旧版两个几乎相同的 txt 存储类。文件位于 {@code config/dsassistant_credentials.json}，
- * 不进版本库，请勿泄露。
- */
+/** 默认服务沿用 v2 字段。其它服务的密钥与各自的接口一起存放。 */
 public final class ApiCredentialsStore {
+    private ApiCredentialsStore() {}
 
-    public static final String DEFAULT_API_URL = "https://api.deepseek.com/v1/chat/completions";
+    public static final class Credentials {
+        public String apiUrl = "https://api.deepseek.com/chat/completions";
+        public String apiKey = "";
 
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Path FILE = Path.of("config", "dsassistant_credentials.json");
-
-    /** 简单缓存：仅当文件修改时间变化时才重新读盘。 */
-    private static Credentials cached;
-    private static long cachedMtime = -1;
-
-    private ApiCredentialsStore() {
-    }
-
-    /** 读取凭证；文件不存在时写入默认值并返回默认 URL + 空 Key。重复调用命中缓存。 */
-    public static synchronized Credentials load() {
-        try {
-            long mtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
-            if (cached != null && mtime == cachedMtime) {
-                return cached;
+        public URI endpoint() {
+            URI uri;
+            try {
+                uri = URI.create(apiUrl.strip());
+            } catch (RuntimeException invalid) {
+                throw new IllegalArgumentException("请填写完整接口地址");
             }
-            Credentials credentials = loadFromDisk();
-            cached = credentials;
-            cachedMtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
-            return credentials;
-        } catch (IOException e) {
-            DsAssistantMod.LOGGER.error("读取 API 凭证失败，使用默认值", e);
-            return cached != null ? cached : new Credentials("", DEFAULT_API_URL);
-        }
-    }
-
-    private static Credentials loadFromDisk() {
-        try {
-            if (!Files.exists(FILE)) {
-                Credentials defaults = new Credentials("", DEFAULT_API_URL);
-                save(defaults);
-                return defaults;
+            if (uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null
+                    || !Set.of("https", "http").contains(uri.getScheme()) || apiKey == null) {
+                throw new IllegalArgumentException("请检查接口地址和密钥");
             }
-            Credentials credentials = GSON.fromJson(Files.readString(FILE), Credentials.class);
-            if (credentials == null) {
-                credentials = new Credentials("", DEFAULT_API_URL);
-            }
-            String url = credentials.apiUrl == null || credentials.apiUrl.isBlank()
-                    ? DEFAULT_API_URL : credentials.apiUrl.trim();
-            String key = credentials.apiKey == null ? "" : credentials.apiKey.trim();
-            logDebug(key, url);
-            return new Credentials(key, url);
-        } catch (IOException | com.google.gson.JsonParseException e) {
-            DsAssistantMod.LOGGER.error("读取 API 凭证失败，使用默认值", e);
-            return new Credentials("", DEFAULT_API_URL);
+            return uri;
+        }
+
+        public boolean official() {
+            return "api.deepseek.com".equalsIgnoreCase(endpoint().getHost());
+        }
+
+        public URI modelsEndpoint() {
+            URI uri = endpoint();
+            String path = uri.getRawPath().replaceAll("/+$", "");
+            String root = path.endsWith("/chat/completions")
+                    ? path.substring(0, path.length() - "/chat/completions".length()) : path;
+            return URI.create(uri.getScheme() + "://" + uri.getRawAuthority() + root + "/models");
         }
     }
 
-    public static synchronized void save(Credentials credentials) {
-        try {
-            Files.createDirectories(FILE.getParent());
-            Files.writeString(FILE, GSON.toJson(credentials));
-            cached = credentials;
-            cachedMtime = Files.exists(FILE) ? Files.getLastModifiedTime(FILE).toMillis() : -1;
-            if (ClientConfig.get().debug()) {
-                DsAssistantMod.LOGGER.info("API 凭证已保存: key 长度={}, url={}",
-                        credentials.apiKey.length(), credentials.apiUrl);
-            }
-        } catch (IOException e) {
-            DsAssistantMod.LOGGER.error("保存 API 凭证失败", e);
+    static void read(String data, ClientConfig target) {
+        Gson gson = new Gson();
+        JsonObject json = JsonParser.parseString(data).getAsJsonObject();
+        Credentials defaults = gson.fromJson(json, Credentials.class);
+        if (defaults.apiUrl == null || defaults.apiUrl.isBlank()) defaults.apiUrl = new Credentials().apiUrl;
+        if (defaults.apiKey == null) defaults.apiKey = "";
+        target.services.put(ClientConfig.DEFAULT, defaults);
+        if (json.has("services")) {
+            json.getAsJsonObject("services").entrySet().forEach(entry -> {
+                if (ClientConfig.DEFAULT.equals(entry.getKey())) throw new IllegalArgumentException("服务名称重复");
+                target.services.put(entry.getKey(), gson.fromJson(entry.getValue(), Credentials.class));
+            });
         }
     }
 
-    private static void logDebug(String key, String url) {
-        if (ClientConfig.get().debug()) {
-            DsAssistantMod.LOGGER.info("API 凭证已加载: key 长度={}, url={}", key.length(), url);
-        }
-    }
-
-    /** 不可变凭证值对象。 */
-    public record Credentials(String apiKey, String apiUrl) {
-
-        public static Credentials of(String apiKey, String apiUrl) {
-            return new Credentials(apiKey, apiUrl);
-        }
+    static String write(ClientConfig source) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Map<String, Credentials> others = new LinkedHashMap<>(source.services);
+        JsonObject json = gson.toJsonTree(others.remove(ClientConfig.DEFAULT)).getAsJsonObject();
+        json.add("services", gson.toJsonTree(others));
+        return gson.toJson(json);
     }
 }

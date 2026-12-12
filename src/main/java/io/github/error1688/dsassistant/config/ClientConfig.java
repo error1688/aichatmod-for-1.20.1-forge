@@ -1,264 +1,133 @@
 package io.github.error1688.dsassistant.config;
 
-import io.github.error1688.dsassistant.DsAssistantMod;
+import com.google.gson.Gson;
 import io.github.error1688.dsassistant.ai.Personality;
 import io.github.error1688.dsassistant.chat.ReplyMode;
-import net.minecraftforge.common.ForgeConfigSpec;
-import net.minecraftforge.fml.common.Mod;
-import net.minecraftforge.fml.config.ModConfig;
-import net.minecraftforge.fml.event.config.ModConfigEvent;
-import org.apache.commons.lang3.tuple.Pair;
+import io.github.error1688.dsassistant.config.ApiCredentialsStore.Credentials;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.*;
+import java.util.regex.Pattern;
 
-/**
- * 客户端配置（TOML）。单例访问：{@link #get()}。
- * 字段含义见各 define 的 comment。
- */
-@Mod.EventBusSubscriber(modid = DsAssistantMod.MOD_ID, bus = Mod.EventBusSubscriber.Bus.MOD)
+/** 编辑时复制一份配置，保存成功后一次性替换当前版本。 */
 public final class ClientConfig {
+    public static final String DEFAULT = "默认";
+    public boolean enabled = true;
+    public boolean debug;
+    public int dailyLimit;
+    public int parallel = 2;
+    public int queueSize = 8;
+    public Rules global = new Rules();
+    public Map<String, Rules> servers = new LinkedHashMap<>();
+    public Map<String, String> personas = new LinkedHashMap<>();
+    public Map<String, Credentials> services = new LinkedHashMap<>();
+    public Map<String, Map<String, String>> notes = new LinkedHashMap<>();
 
-    private static final ClientConfig INSTANCE = create();
-
-    private final ForgeConfigSpec.BooleanValue enabled;
-    private final ForgeConfigSpec.EnumValue<ReplyMode> mode;
-    private final ForgeConfigSpec.ConfigValue<String> model;
-    private final ForgeConfigSpec.EnumValue<Personality> personality;
-    private final ForgeConfigSpec.ConfigValue<String> customPrompt;
-    private final ForgeConfigSpec.ConfigValue<List<? extends String>> playerList;
-    private final ForgeConfigSpec.BooleanValue listIsWhitelist;
-    private final ForgeConfigSpec.BooleanValue autoReplyEnabled;
-    private final ForgeConfigSpec.IntValue maxTokens;
-    private final ForgeConfigSpec.DoubleValue temperature;
-    private final ForgeConfigSpec.BooleanValue debug;
-
-    private final ForgeConfigSpec spec;
-    private volatile ModConfig loadedConfig;
-
-    private static ClientConfig create() {
-        Pair<Holder, ForgeConfigSpec> pair = new ForgeConfigSpec.Builder().configure(Holder::new);
-        return new ClientConfig(pair.getLeft(), pair.getRight());
-    }
-
-    private ClientConfig(Holder holder, ForgeConfigSpec spec) {
-        this.enabled = holder.enabled;
-        this.mode = holder.mode;
-        this.model = holder.model;
-        this.personality = holder.personality;
-        this.customPrompt = holder.customPrompt;
-        this.playerList = holder.playerList;
-        this.listIsWhitelist = holder.listIsWhitelist;
-        this.autoReplyEnabled = holder.autoReplyEnabled;
-        this.maxTokens = holder.maxTokens;
-        this.temperature = holder.temperature;
-        this.debug = holder.debug;
-        this.spec = spec;
-    }
-
-    public static ClientConfig get() {
-        return INSTANCE;
-    }
-
-    public static ForgeConfigSpec spec() {
-        return INSTANCE.spec;
-    }
-
-    /** 保存当前配置到磁盘（需先完成加载）。 */
-    public void save() {
-        ModConfig config = loadedConfig;
-        if (config != null) {
-            config.save();
-        } else {
-            DsAssistantMod.LOGGER.warn("客户端配置尚未加载，跳过保存");
+    public ClientConfig() {
+        services.put(DEFAULT, new Credentials());
+        for (Personality value : Personality.values()) {
+            personas.put(value.name(), value.isCustom() ? "你是一个友好的助手。" : value.systemPrompt());
         }
     }
 
-    // ---- 各配置项的只读访问器 ----
-
-    public boolean enabled() {
-        return enabled.get();
+    public ClientConfig copy() {
+        Gson gson = new Gson();
+        return gson.fromJson(gson.toJson(this), ClientConfig.class);
     }
 
-    public ReplyMode mode() {
-        return mode.get();
+    public Rules rules(String server) {
+        return servers.getOrDefault(server, global);
     }
 
-    public String model() {
-        return model.get();
+    public Rules override(String server) {
+        return servers.computeIfAbsent(server, key -> {
+            Gson gson = new Gson();
+            return gson.fromJson(gson.toJson(global), Rules.class);
+        });
     }
 
-    public Personality personality() {
-        return personality.get();
+    public Credentials service(Rules rules) {
+        return Objects.requireNonNull(services.get(rules.service), "找不到服务配置");
     }
 
-    public String customPrompt() {
-        return customPrompt.get();
+    public String prompt(Rules rules, String player) {
+        return personas.get(rules.persona(player));
     }
 
-    public boolean autoReplyEnabled() {
-        return autoReplyEnabled.get();
+    public String note(String server, String player) {
+        return notes.getOrDefault(server, Map.of()).getOrDefault(player.toLowerCase(Locale.ROOT), "");
     }
 
-    public boolean listIsWhitelist() {
-        return listIsWhitelist.get();
-    }
-
-    public int maxTokens() {
-        return maxTokens.get();
-    }
-
-    public double temperature() {
-        return temperature.get();
-    }
-
-    public boolean debug() {
-        return debug.get();
-    }
-
-    /**
-     * 判断玩家是否在名单限制范围内（名单为空表示不限制）。
-     */
-    public boolean isPlayerAllowed(String playerName) {
-        List<String> list = playerList.get().stream()
-                .map(String::valueOf)
-                .toList();
-        if (list.isEmpty()) {
-            return true;
+    public void validate() {
+        range(parallel, 1, 6, "同时请求数");
+        range(queueSize, 1, 64, "队列长度");
+        range(dailyLimit, 0, 100000, "每日自动请求上限");
+        for (Credentials credential : services.values()) credential.endpoint();
+        if (!services.containsKey(DEFAULT) || personas.values().stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException("服务或人格数据缺失");
         }
-        boolean contains = list.contains(playerName);
-        return listIsWhitelist.get() ? contains : !contains;
+        check(global);
+        servers.values().forEach(this::check);
     }
 
-    // ---- 原始值句柄，仅供 UI 层读写 ----
-
-    public ForgeConfigSpec.BooleanValue enabledValue() {
-        return enabled;
-    }
-
-    public ForgeConfigSpec.EnumValue<ReplyMode> modeValue() {
-        return mode;
-    }
-
-    public ForgeConfigSpec.ConfigValue<String> modelValue() {
-        return model;
-    }
-
-    public ForgeConfigSpec.EnumValue<Personality> personalityValue() {
-        return personality;
-    }
-
-    public ForgeConfigSpec.ConfigValue<String> customPromptValue() {
-        return customPrompt;
-    }
-
-    public ForgeConfigSpec.ConfigValue<List<? extends String>> playerListValue() {
-        return playerList;
-    }
-
-    public ForgeConfigSpec.BooleanValue listIsWhitelistValue() {
-        return listIsWhitelist;
-    }
-
-    public ForgeConfigSpec.BooleanValue autoReplyEnabledValue() {
-        return autoReplyEnabled;
-    }
-
-    public ForgeConfigSpec.IntValue maxTokensValue() {
-        return maxTokens;
-    }
-
-    public ForgeConfigSpec.DoubleValue temperatureValue() {
-        return temperature;
-    }
-
-    public ForgeConfigSpec.BooleanValue debugValue() {
-        return debug;
-    }
-
-    @Mod.EventBusSubscriber(modid = DsAssistantMod.MOD_ID, bus = Mod.EventBusSubscriber.Bus.MOD)
-    private static final class ConfigWatcher {
-
-        @net.minecraftforge.eventbus.api.SubscribeEvent
-        public static void onLoaded(ModConfigEvent.Loading event) {
-            trackIfClient(event);
+    private void check(Rules rules) {
+        service(rules);
+        if (rules.mode == null || rules.trigger == null || rules.model.isBlank() || rules.playerList == null
+                || !personas.containsKey(rules.personality) || !personas.keySet().containsAll(rules.bindings.values())) {
+            throw new IllegalArgumentException("请检查规则、模型和人格");
         }
-
-        @net.minecraftforge.eventbus.api.SubscribeEvent
-        public static void onReloaded(ModConfigEvent.Reloading event) {
-            trackIfClient(event);
-        }
-
-        private static void trackIfClient(ModConfigEvent event) {
-            if (event.getConfig().getType() == ModConfig.Type.CLIENT) {
-                INSTANCE.loadedConfig = event.getConfig();
-            }
+        range(rules.mergeSeconds, 0, 20, "合并时间");
+        range(rules.cooldown, 0, 3600, "冷却时间");
+        range(rules.maxTokens, 1, 8192, "最大 Token 数");
+        if (!Double.isFinite(rules.temperature) || rules.temperature < 0 || rules.temperature > 2) {
+            throw new IllegalArgumentException("温度应在 0 到 2 之间");
         }
     }
 
-    /** 配置项定义容器（构造期使用）。 */
-    private static final class Holder {
+    private static void range(int n, int min, int max, String title) {
+        if (n < min || n > max) throw new IllegalArgumentException(title + "应在 " + min + " 到 " + max + " 之间");
+    }
 
-        final ForgeConfigSpec.BooleanValue enabled;
-        final ForgeConfigSpec.EnumValue<ReplyMode> mode;
-        final ForgeConfigSpec.ConfigValue<String> model;
-        final ForgeConfigSpec.EnumValue<Personality> personality;
-        final ForgeConfigSpec.ConfigValue<String> customPrompt;
-        final ForgeConfigSpec.ConfigValue<List<? extends String>> playerList;
-        final ForgeConfigSpec.BooleanValue listIsWhitelist;
-        final ForgeConfigSpec.BooleanValue autoReplyEnabled;
-        final ForgeConfigSpec.IntValue maxTokens;
-        final ForgeConfigSpec.DoubleValue temperature;
-        final ForgeConfigSpec.BooleanValue debug;
+    public enum Trigger { ALL, MENTION, KEYWORD, EITHER }
 
-        Holder(ForgeConfigSpec.Builder builder) {
-            builder.comment("通用设置").push("general");
+    public static final class Rules {
+        public ReplyMode mode = ReplyMode.PREVIEW;
+        public boolean autoReplyEnabled = true;
+        public boolean listIsWhitelist;
+        public List<String> playerList = new ArrayList<>();
+        public String service = DEFAULT;
+        public String model = "deepseek-flash";
+        public String personality = Personality.PROFESSIONAL_MC.name();
+        public Map<String, String> bindings = new LinkedHashMap<>();
+        public Trigger trigger = Trigger.ALL;
+        public String keywords = "";
+        public String template = "";
+        public String language = "简体中文";
+        public int maxTokens = 200;
+        public double temperature = 0.7;
+        public int mergeSeconds = 2;
+        public int cooldown = 10;
 
-            enabled = builder
-                    .comment("启用模组")
-                    .define("enabled", true);
+        public String persona(String player) {
+            return bindings.getOrDefault(player.toLowerCase(Locale.ROOT), personality);
+        }
 
-            mode = builder
-                    .comment("模式：AUTO_REPLY 自动回复，CLICKABLE_REPLY 可点击回复")
-                    .defineEnum("mode", ReplyMode.AUTO_REPLY);
+        public boolean allowed(String player) {
+            return listIsWhitelist == playerList.stream().anyMatch(player::equalsIgnoreCase);
+        }
 
-            model = builder
-                    .comment("模型名称，例如 deepseek-chat")
-                    .define("model", "deepseek-chat");
-
-            personality = builder
-                    .comment("人格预设：PROFESSIONAL_MC（专业 MC 玩家），SUNBA_HUANGPAI（孙吧黄牌），CATGIRL（猫娘），CUSTOM（自定义）")
-                    .defineEnum("personality", Personality.PROFESSIONAL_MC);
-
-            customPrompt = builder
-                    .comment("当人格为 CUSTOM 时的自定义提示词")
-                    .define("customPrompt", "你是一个友好的助手。");
-
-            playerList = builder
-                    .comment("玩家名单（用于黑/白名单）")
-                    .defineList("playerList", ArrayList::new, it -> it instanceof String);
-
-            listIsWhitelist = builder
-                    .comment("true = 白名单（仅这些玩家），false = 黑名单（忽略这些玩家）")
-                    .define("listIsWhitelist", false);
-
-            autoReplyEnabled = builder
-                    .comment("启用自动回复（仅在自动回复模式下有效）")
-                    .define("autoReplyEnabled", true);
-
-            maxTokens = builder
-                    .comment("最大回复 token 数")
-                    .defineInRange("maxTokens", 200, 1, 2000);
-
-            temperature = builder
-                    .comment("温度（0.0 到 2.0）")
-                    .defineInRange("temperature", 0.7, 0.0, 2.0);
-
-            debug = builder
-                    .comment("调试模式：输出详细日志（API 请求、Key 加载等）")
-                    .define("debug", false);
-
-            builder.pop();
+        public boolean matches(String self, String message) {
+            if (trigger == Trigger.ALL) return true;
+            boolean mentioned = !self.isBlank() && Pattern.compile("(?i)(?<![a-z0-9_])" + Pattern.quote(self)
+                    + "(?![a-z0-9_])").matcher(message).find();
+            String folded = message.toLowerCase(Locale.ROOT);
+            boolean keyword = Arrays.stream(keywords.split("[,，]")).map(String::strip).filter(s -> !s.isEmpty())
+                    .anyMatch(s -> folded.contains(s.toLowerCase(Locale.ROOT)));
+            return switch (trigger) {
+                case KEYWORD -> keyword;
+                case MENTION -> mentioned;
+                case EITHER -> keyword || mentioned;
+                case ALL -> true;
+            };
         }
     }
 }

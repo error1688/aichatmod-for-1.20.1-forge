@@ -1,73 +1,45 @@
 package io.github.error1688.dsassistant.chat;
 
-import io.github.error1688.dsassistant.DsAssistantMod;
-import io.github.error1688.dsassistant.ai.AiChatService;
-import io.github.error1688.dsassistant.ai.AiResult;
-import io.github.error1688.dsassistant.config.ClientConfig;
+import io.github.error1688.dsassistant.chat.ReplyCoordinator.*;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.ClickEvent;
-import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.HoverEvent;
-import net.minecraft.network.chat.Style;
+import net.minecraft.network.chat.*;
 
-/**
- * 统一的回复投递出口：整个模组只有这一个地方决定"把 AI 回复发到公屏
- * 还是以本地提示展示"，替代旧版散落在三个类里的重复逻辑。
- */
-public final class AiReplySender {
+public final class AiReplySender implements ReplyCoordinator.Output {
+    public static final String PREFIX = "dsassistant-local:";
 
-    public static final String CHAT_TAG = "[DS助手] ";
-
-    private AiReplySender() {
+    public static MutableComponent button(String name, String action, String hint) {
+        return Component.literal(" [" + name + "]").setStyle(Style.EMPTY.withColor(ChatFormatting.AQUA)
+                .withClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, PREFIX + action))
+                .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint))));
     }
-
-    /**
-     * 将请求结果投递到游戏：成功 → 以本地玩家身份发到聊天栏；
-     * 失败 → 仅向本地玩家显示红色错误提示。
-     */
-    public static void deliver(AiResult result) {
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null) {
-            return;
-        }
-        if (result.isSuccess()) {
-            String content = result.content();
-            if (content == null || content.isBlank()) {
-                showError(mc, "AI 返回内容为空");
-                return;
-            }
-            mc.player.connection.sendChat(content);
-        } else {
-            showError(mc, result.error());
-        }
+    private static void display(Component message) {
+        var mc = Minecraft.getInstance();
+        if (mc.player != null) mc.gui.getChat().addMessage(Component.literal("[DS] ")
+                .withStyle(ChatFormatting.GOLD).append(message));
     }
-
-    public static void showError(Minecraft mc, String message) {
-        if (mc.player != null) {
-            mc.player.displayClientMessage(Component.literal(CHAT_TAG + message).withStyle(ChatFormatting.RED), false);
-        }
+    public static void notice(String text) { display(Component.literal(text).withStyle(ChatFormatting.WHITE)); }
+    @Override public void local(String text) { notice(text); }
+    @Override public boolean valid(Target target, Kind kind) {
+        var assistant = Assistant.INSTANCE;
+        if (!assistant.connected() || !assistant.config().enabled) return false;
+        if (kind == Kind.ASK || kind == Kind.TRANSLATE) return true;
+        if (target.id().startsWith("name/")) return kind != Kind.AUTO;
+        var player = Minecraft.getInstance().getConnection().getPlayerInfo(target.name());
+        return player != null && player.getProfile().getId().toString().equals(target.id());
     }
-
-    /** 为聊天消息追加可点击的"[AI回复]"组件。 */
-    public static Component appendClickableReply(Component original, String playerName, String content) {
-        Component clickable = Component.literal(" [AI回复]")
-                .setStyle(Style.EMPTY
-                        .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND,
-                                "/dsassistant reply " + playerName + " " + content))
-                        .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
-                                Component.literal("点击获取 AI 回复"))));
-        return original.copy().append(clickable);
+    @Override public boolean send(String text) {
+        var mc = Minecraft.getInstance();
+        if (!Assistant.INSTANCE.connected()) return false;
+        mc.player.connection.sendChat(text);
+        return true;
     }
-
-    /** 自动回复入口：带开关检查与调试日志。 */
-    public static void requestAutoReply(String playerName, String content) {
-        if (!ClientConfig.get().autoReplyEnabled()) {
-            return;
-        }
-        if (ClientConfig.get().debug()) {
-            DsAssistantMod.LOGGER.info("自动回复玩家 {}: {}", playerName, content);
-        }
-        AiChatService.request(playerName, content, AiReplySender::deliver);
+    @Override public void show(Draft draft) {
+        display(Component.literal("回复 " + draft.target().name() + "  ·  " + ReplyPolicy.clean(draft.question(), 80))
+                .withStyle(ChatFormatting.GRAY).append(Component.literal("\n" + draft.answer()).withStyle(ChatFormatting.WHITE))
+                .append(button("发送到公屏", "send:" + draft.id(), "以你的身份公开发送"))
+                .append(button("编辑", "edit:" + draft.id(), "修改草稿后确认发送"))
+                .append(button("重新生成", "regen:" + draft.id(), "再次请求模型"))
+                .append(button("丢弃", "drop:" + draft.id(), "丢弃草稿")));
     }
 }

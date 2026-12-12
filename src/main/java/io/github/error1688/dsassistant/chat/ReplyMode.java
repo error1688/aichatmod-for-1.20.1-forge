@@ -6,7 +6,8 @@ package io.github.error1688.dsassistant.chat;
 public enum ReplyMode {
 
     AUTO_REPLY("自动回复"),
-    CLICKABLE_REPLY("可点击回复");
+    CLICKABLE_REPLY("点击即发"),
+    PREVIEW("点击预览");
 
     private final String displayName;
 

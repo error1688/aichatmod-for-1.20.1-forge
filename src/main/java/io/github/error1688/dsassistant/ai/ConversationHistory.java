@@ -1,44 +1,32 @@
 package io.github.error1688.dsassistant.ai;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.List;
 
-/**
- * 有界、线程安全的对话历史。所有访问都经过同步，
- * 供后台 HTTP 工作线程读写。
- */
+/** 只在客户端线程提交完整的问答，工作线程读取不可变快照。 */
 public final class ConversationHistory {
-
-    private final int maxMessages;
-    private final Deque<ChatMessage> messages = new ArrayDeque<>();
+    private final int limit;
+    private final List<ChatMessage> messages = new ArrayList<>();
 
     public ConversationHistory(int maxMessages) {
-        this.maxMessages = maxMessages;
+        limit = Math.max(2, maxMessages);
     }
 
-    public synchronized void addUser(String content) {
-        add(ChatMessage.user(content));
+    public void append(String question, String reply) {
+        messages.add(ChatMessage.user(question));
+        messages.add(ChatMessage.assistant(reply));
+        if (messages.size() > limit) messages.subList(0, 2).clear();
     }
 
-    public synchronized void addAssistant(String content) {
-        add(ChatMessage.assistant(content));
+    public void replace(int turn, String answer) {
+        messages.set(turn * 2 + 1, ChatMessage.assistant(answer));
     }
 
-    public synchronized void clear() {
+    public void clear() {
         messages.clear();
     }
 
-    /** @return 历史快照；调用方若在快照前已 {@link #addUser}，快照会包含该新消息。 */
-    public synchronized List<ChatMessage> snapshot() {
-        return new ArrayList<>(messages);
-    }
-
-    private void add(ChatMessage message) {
-        messages.addLast(message);
-        while (messages.size() > maxMessages) {
-            messages.removeFirst();
-        }
+    public List<ChatMessage> snapshot() {
+        return List.copyOf(messages);
     }
 }
